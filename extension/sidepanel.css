@@ -439,12 +439,14 @@ select:focus {
   gap: 4px;
 }
 
-.library__item img {
+.library__item img,
+.library__item video {
   width: 100%;
   aspect-ratio: 1 / 1;
   object-fit: cover;
   border-radius: 4px;
   background: var(--surface-2);
+  display: block;
 }
 
 .library__prompt {

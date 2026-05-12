@@ -48,21 +48,47 @@ chrome.tabs.onUpdated.addListener(async (tabId, _info, tab) => {
   }
 });
 
-// Find or create a Leonardo tab to run the queue against.
-async function ensureLeonardoTab() {
+// Find or create a Leonardo tab to run the queue against. When `targetUrl`
+// is provided we navigate the tab there if its current URL doesn't already
+// match the relevant Leonardo route (so the Video tab can force the
+// /generate?... URL even if the user is currently on /image-generation).
+async function ensureLeonardoTab(targetUrl) {
+  const fallback = targetUrl || LEONARDO_GENERATE_URL;
+
+  const routeMatches = (url) => {
+    if (!url || !targetUrl) return true;
+    try {
+      const a = new URL(url);
+      const b = new URL(targetUrl);
+      return a.origin === b.origin && a.pathname === b.pathname;
+    } catch {
+      return false;
+    }
+  };
+
   const stored = await chrome.storage.local.get(["lastLeonardoTabId"]);
   if (stored.lastLeonardoTabId != null) {
     const existing = await chrome.tabs.get(stored.lastLeonardoTabId).catch(() => null);
     if (existing && existing.url?.startsWith("https://app.leonardo.ai/")) {
+      if (targetUrl && !routeMatches(existing.url)) {
+        const updated = await chrome.tabs.update(existing.id, { url: targetUrl });
+        await chrome.storage.local.set({ lastLeonardoTabId: updated.id, lastLeonardoUrl: targetUrl });
+        return updated;
+      }
       return existing;
     }
   }
   const [match] = await chrome.tabs.query({ url: "https://app.leonardo.ai/*" });
   if (match) {
+    if (targetUrl && !routeMatches(match.url)) {
+      const updated = await chrome.tabs.update(match.id, { url: targetUrl });
+      await chrome.storage.local.set({ lastLeonardoTabId: updated.id, lastLeonardoUrl: targetUrl });
+      return updated;
+    }
     await chrome.storage.local.set({ lastLeonardoTabId: match.id, lastLeonardoUrl: match.url });
     return match;
   }
-  const created = await chrome.tabs.create({ url: LEONARDO_GENERATE_URL });
+  const created = await chrome.tabs.create({ url: fallback });
   await chrome.storage.local.set({ lastLeonardoTabId: created.id, lastLeonardoUrl: created.url });
   return created;
 }
@@ -123,7 +149,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     try {
       switch (msg?.type) {
         case "ensureLeonardoTab": {
-          const tab = await ensureLeonardoTab();
+          const tab = await ensureLeonardoTab(msg.targetUrl);
           if (tab.id != null && msg.focus) {
             await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
             await chrome.tabs.update(tab.id, { active: true }).catch(() => {});
@@ -135,7 +161,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         case "detectReadiness":
         case "waitForCompletion":
         case "cancelJob": {
-          const tab = await ensureLeonardoTab();
+          const tab = await ensureLeonardoTab(msg.targetUrl);
           const result = await sendToTab(tab.id, msg);
           sendResponse(result);
           return;

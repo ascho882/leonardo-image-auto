@@ -1,10 +1,18 @@
 // Side panel UI controller. Owns the queue state and orchestrates the
 // background worker + content script.
+//
+// The panel has two run lanes (Image and Video). They share all run-loop
+// logic; the differences are encoded in each lane's `mode` and an optional
+// `targetUrl` (the URL the background should make sure the Leonardo tab is
+// on before running). Each lane has its own DOM elements for prompt input,
+// run controls, queue, log, and status card.
 
 import {
   DEFAULT_PROMPT_SELECTORS,
   DEFAULT_GENERATE_SELECTORS,
   DEFAULT_IMAGE_SELECTORS,
+  DEFAULT_VIDEO_SELECTORS,
+  DEFAULT_VIDEO_URL,
   DEFAULT_FILENAME_TEMPLATE,
   DEFAULT_SETTINGS,
 } from "./modules/defaults.js";
@@ -26,120 +34,199 @@ import {
 
 const $ = (id) => document.getElementById(id);
 
-const ui = {
+// ---------- LANES ---------------------------------------------------------
+
+function makeLane({ id, mode, ids, targetUrlFn, defaultTimeout }) {
+  return {
+    id,
+    mode,
+    targetUrlFn,
+    defaultTimeout,
+    state: {
+      queue: [],
+      running: false,
+      paused: false,
+      stopRequested: false,
+    },
+    ui: {
+      statusValue: $(ids.statusValue),
+      tabValue: $(ids.tabValue),
+      lastCheckValue: $(ids.lastCheckValue),
+      detectBtn: $(ids.detectBtn),
+      promptInput: $(ids.promptInput),
+      promptFile: $(ids.promptFile),
+      clearPromptsBtn: $(ids.clearPromptsBtn),
+      promptCount: $(ids.promptCount),
+      delayInput: $(ids.delayInput),
+      timeoutInput: $(ids.timeoutInput),
+      startBtn: $(ids.startBtn),
+      pauseBtn: $(ids.pauseBtn),
+      stopBtn: $(ids.stopBtn),
+      queueList: $(ids.queueList),
+      queueSummary: $(ids.queueSummary),
+      logBody: $(ids.logBody),
+      clearLogBtn: $(ids.clearLogBtn),
+    },
+  };
+}
+
+const imageLane = makeLane({
+  id: "image",
+  mode: "image",
+  defaultTimeout: 180,
+  targetUrlFn: () => null, // background defaults to /image-generation
+  ids: {
+    statusValue: "statusValue",
+    tabValue: "tabValue",
+    lastCheckValue: "lastCheckValue",
+    detectBtn: "detectBtn",
+    promptInput: "promptInput",
+    promptFile: "promptFile",
+    clearPromptsBtn: "clearPromptsBtn",
+    promptCount: "promptCount",
+    delayInput: "delayInput",
+    timeoutInput: "timeoutInput",
+    startBtn: "startBtn",
+    pauseBtn: "pauseBtn",
+    stopBtn: "stopBtn",
+    queueList: "queueList",
+    queueSummary: "queueSummary",
+    logBody: "logBody",
+    clearLogBtn: "clearLogBtn",
+  },
+});
+
+const videoLane = makeLane({
+  id: "video",
+  mode: "video",
+  defaultTimeout: 600,
+  targetUrlFn: () => state.settings.videoUrl?.trim() || DEFAULT_VIDEO_URL,
+  ids: {
+    statusValue: "videoStatusValue",
+    tabValue: "videoTabValue",
+    lastCheckValue: "videoLastCheckValue",
+    detectBtn: "videoDetectBtn",
+    promptInput: "videoPromptInput",
+    promptFile: "videoPromptFile",
+    clearPromptsBtn: "videoClearPromptsBtn",
+    promptCount: "videoPromptCount",
+    delayInput: "videoDelayInput",
+    timeoutInput: "videoTimeoutInput",
+    startBtn: "videoStartBtn",
+    pauseBtn: "videoPauseBtn",
+    stopBtn: "videoStopBtn",
+    queueList: "videoQueueList",
+    queueSummary: "videoQueueSummary",
+    logBody: "videoLogBody",
+    clearLogBtn: "videoClearLogBtn",
+  },
+});
+
+const lanes = { image: imageLane, video: videoLane };
+
+const sharedUi = {
   versionLabel: $("versionLabel"),
-  statusValue: $("statusValue"),
-  tabValue: $("tabValue"),
-  lastCheckValue: $("lastCheckValue"),
-  detectBtn: $("detectBtn"),
-  promptInput: $("promptInput"),
-  promptFile: $("promptFile"),
-  clearPromptsBtn: $("clearPromptsBtn"),
-  promptCount: $("promptCount"),
   splitMode: $("splitMode"),
-  delayInput: $("delayInput"),
-  timeoutInput: $("timeoutInput"),
   autoDownload: $("autoDownload"),
   autoRetry: $("autoRetry"),
-  startBtn: $("startBtn"),
-  pauseBtn: $("pauseBtn"),
-  stopBtn: $("stopBtn"),
-  queueList: $("queueList"),
-  queueSummary: $("queueSummary"),
-  logBody: $("logBody"),
-  clearLogBtn: $("clearLogBtn"),
   librarySummary: $("librarySummary"),
   libraryList: $("libraryList"),
   clearLibraryBtn: $("clearLibraryBtn"),
   promptSelector: $("promptSelector"),
   generateSelector: $("generateSelector"),
   imageSelector: $("imageSelector"),
+  videoSelector: $("videoSelector"),
+  videoUrl: $("videoUrl"),
   filenameTemplate: $("filenameTemplate"),
   promptSelectorDefault: $("promptSelectorDefault"),
   generateSelectorDefault: $("generateSelectorDefault"),
   imageSelectorDefault: $("imageSelectorDefault"),
+  videoSelectorDefault: $("videoSelectorDefault"),
+  videoUrlDefault: $("videoUrlDefault"),
   saveSettingsBtn: $("saveSettingsBtn"),
   resetSettingsBtn: $("resetSettingsBtn"),
+  openVideoGenBtn: $("openVideoGenBtn"),
 };
 
 const state = {
-  queue: [],
-  running: false,
-  paused: false,
-  stopRequested: false,
   settings: { ...DEFAULT_SETTINGS },
 };
 
 // ---------- INIT ----------------------------------------------------------
 
 async function init() {
-  ui.versionLabel.textContent = `v${chrome.runtime.getManifest().version}`;
+  sharedUi.versionLabel.textContent = `v${chrome.runtime.getManifest().version}`;
 
-  ui.promptSelectorDefault.textContent = `Default: ${DEFAULT_PROMPT_SELECTORS}`;
-  ui.generateSelectorDefault.textContent = `Default: ${DEFAULT_GENERATE_SELECTORS}`;
-  ui.imageSelectorDefault.textContent = `Default: ${DEFAULT_IMAGE_SELECTORS}`;
+  sharedUi.promptSelectorDefault.textContent = `Default: ${DEFAULT_PROMPT_SELECTORS}`;
+  sharedUi.generateSelectorDefault.textContent = `Default: ${DEFAULT_GENERATE_SELECTORS}`;
+  sharedUi.imageSelectorDefault.textContent = `Default: ${DEFAULT_IMAGE_SELECTORS}`;
+  sharedUi.videoSelectorDefault.textContent = `Default: ${DEFAULT_VIDEO_SELECTORS}`;
+  sharedUi.videoUrlDefault.textContent = `Default: ${DEFAULT_VIDEO_URL}`;
 
   state.settings = await readSettings(DEFAULT_SETTINGS);
   hydrateSettings(state.settings);
 
   await refreshLibrary();
   await refreshTabInfo();
-  await detect({ silent: true });
+  // Silent detection per lane so users see initial state.
+  await detect(imageLane, { silent: true });
 
   wireEvents();
 }
 
 function hydrateSettings(s) {
-  ui.promptSelector.value = s.promptSelector || "";
-  ui.generateSelector.value = s.generateSelector || "";
-  ui.imageSelector.value = s.imageSelector || "";
-  ui.filenameTemplate.value = s.filenameTemplate || DEFAULT_FILENAME_TEMPLATE;
-  ui.delayInput.value = String(s.delaySeconds ?? 3);
-  ui.timeoutInput.value = String(s.timeoutSeconds ?? 180);
-  ui.autoDownload.checked = !!s.autoDownload;
-  ui.autoRetry.checked = !!s.autoRetry;
-  ui.splitMode.value = s.splitMode || "line";
+  sharedUi.promptSelector.value = s.promptSelector || "";
+  sharedUi.generateSelector.value = s.generateSelector || "";
+  sharedUi.imageSelector.value = s.imageSelector || "";
+  sharedUi.videoSelector.value = s.videoSelector || "";
+  sharedUi.videoUrl.value = s.videoUrl || "";
+  sharedUi.filenameTemplate.value = s.filenameTemplate || DEFAULT_FILENAME_TEMPLATE;
+  imageLane.ui.delayInput.value = String(s.delaySeconds ?? 3);
+  imageLane.ui.timeoutInput.value = String(s.timeoutSeconds ?? 180);
+  videoLane.ui.delayInput.value = String(s.delaySeconds ?? 3);
+  videoLane.ui.timeoutInput.value = String(s.videoTimeoutSeconds ?? 600);
+  sharedUi.autoDownload.checked = !!s.autoDownload;
+  sharedUi.autoRetry.checked = !!s.autoRetry;
+  sharedUi.splitMode.value = s.splitMode || "line";
 }
 
 function wireEvents() {
-  // Tabs
   document.querySelectorAll(".tab").forEach((btn) => {
     btn.addEventListener("click", () => activateTab(btn.dataset.tab));
   });
 
-  // Prompt area
-  ui.promptInput.addEventListener("input", () => updatePromptCount());
-  ui.promptFile.addEventListener("change", onPromptFileSelected);
-  ui.clearPromptsBtn.addEventListener("click", () => {
-    ui.promptInput.value = "";
-    updatePromptCount();
+  for (const lane of Object.values(lanes)) {
+    lane.ui.promptInput.addEventListener("input", () => updatePromptCount(lane));
+    lane.ui.promptFile.addEventListener("change", (e) => onPromptFileSelected(lane, e));
+    lane.ui.clearPromptsBtn.addEventListener("click", () => {
+      lane.ui.promptInput.value = "";
+      updatePromptCount(lane);
+    });
+    lane.ui.detectBtn.addEventListener("click", () => detect(lane));
+    lane.ui.startBtn.addEventListener("click", () => onStart(lane));
+    lane.ui.pauseBtn.addEventListener("click", () => onPauseResume(lane));
+    lane.ui.stopBtn.addEventListener("click", () => onStop(lane));
+    lane.ui.clearLogBtn.addEventListener("click", () => {
+      lane.ui.logBody.textContent = "";
+    });
+  }
+
+  sharedUi.splitMode.addEventListener("change", () => {
+    updatePromptCount(imageLane);
+    updatePromptCount(videoLane);
   });
-  ui.splitMode.addEventListener("change", () => updatePromptCount());
 
-  // Detection
-  ui.detectBtn.addEventListener("click", () => detect());
+  sharedUi.openVideoGenBtn.addEventListener("click", onOpenVideoGenerator);
 
-  // Run controls
-  ui.startBtn.addEventListener("click", onStart);
-  ui.pauseBtn.addEventListener("click", onPauseResume);
-  ui.stopBtn.addEventListener("click", onStop);
+  sharedUi.saveSettingsBtn.addEventListener("click", onSaveSettings);
+  sharedUi.resetSettingsBtn.addEventListener("click", onResetSettings);
 
-  // Settings
-  ui.saveSettingsBtn.addEventListener("click", onSaveSettings);
-  ui.resetSettingsBtn.addEventListener("click", onResetSettings);
-
-  // Log + library
-  ui.clearLogBtn.addEventListener("click", () => {
-    ui.logBody.textContent = "";
-  });
-  ui.clearLibraryBtn.addEventListener("click", async () => {
+  sharedUi.clearLibraryBtn.addEventListener("click", async () => {
     await clearLibrary();
     await chrome.runtime.sendMessage({ type: "clearDownloadCache" }).catch(() => {});
     await refreshLibrary();
   });
   onStorageChanged("library", () => refreshLibrary());
-
-  // Stay aware of tab changes
   chrome.tabs.onActivated.addListener(() => refreshTabInfo());
 }
 
@@ -156,17 +243,17 @@ function activateTab(name) {
 
 // ---------- PROMPT INGEST -------------------------------------------------
 
-function updatePromptCount() {
-  const prompts = parsePrompts(ui.promptInput.value, ui.splitMode.value);
-  ui.promptCount.textContent = `${prompts.length} prompt${prompts.length === 1 ? "" : "s"}`;
+function updatePromptCount(lane) {
+  const prompts = parsePrompts(lane.ui.promptInput.value, sharedUi.splitMode.value);
+  lane.ui.promptCount.textContent = `${prompts.length} prompt${prompts.length === 1 ? "" : "s"}`;
 }
 
-async function onPromptFileSelected(e) {
+async function onPromptFileSelected(lane, e) {
   const file = e.target.files?.[0];
   if (!file) return;
   const text = await file.text();
-  ui.promptInput.value = text;
-  updatePromptCount();
+  lane.ui.promptInput.value = text;
+  updatePromptCount(lane);
   e.target.value = "";
 }
 
@@ -174,55 +261,66 @@ async function onPromptFileSelected(e) {
 
 async function refreshTabInfo() {
   const stored = await chrome.storage.local.get(["lastLeonardoTabId", "lastLeonardoUrl"]);
-  if (stored.lastLeonardoTabId != null && stored.lastLeonardoUrl) {
-    ui.tabValue.textContent = stored.lastLeonardoUrl.replace("https://app.leonardo.ai", "");
-  } else {
-    ui.tabValue.textContent = "Not detected";
-  }
+  const label = stored.lastLeonardoUrl
+    ? stored.lastLeonardoUrl.replace("https://app.leonardo.ai", "")
+    : "Not detected";
+  imageLane.ui.tabValue.textContent = label;
+  videoLane.ui.tabValue.textContent = label;
 }
 
-async function detect({ silent = false } = {}) {
-  ui.statusValue.textContent = "Detecting…";
+async function detect(lane, { silent = false } = {}) {
+  lane.ui.statusValue.textContent = "Detecting…";
   try {
-    await chrome.runtime.sendMessage({ type: "ensureLeonardoTab", focus: !silent });
+    const targetUrl = lane.targetUrlFn();
+    await chrome.runtime.sendMessage({
+      type: "ensureLeonardoTab",
+      focus: !silent,
+      targetUrl,
+    });
     const res = await chrome.runtime.sendMessage({
       type: "detectReadiness",
       settings: state.settings,
+      mode: lane.mode,
+      targetUrl,
     });
-    ui.lastCheckValue.textContent = new Date().toLocaleTimeString();
+    lane.ui.lastCheckValue.textContent = new Date().toLocaleTimeString();
     await refreshTabInfo();
     if (!res?.ok) {
-      ui.statusValue.textContent = "Detect failed";
-      log("[detect] " + (res?.error || "unknown error"));
+      lane.ui.statusValue.textContent = "Detect failed";
+      log(lane, "[detect] " + (res?.error || "unknown error"));
       return;
     }
     if (!res.onGenPage) {
-      ui.statusValue.textContent = "Wrong page";
-      log("[detect] Leonardo tab is open but not on the image-generation route.");
+      lane.ui.statusValue.textContent = "Wrong page";
+      log(
+        lane,
+        `[detect] Leonardo tab is on '${res.pageKind || "other"}' — not the ${lane.mode} route.`,
+      );
       return;
     }
     if (!res.ready) {
-      ui.statusValue.textContent = "UI not found";
+      lane.ui.statusValue.textContent = "UI not found";
       log(
+        lane,
         `[detect] prompt=${res.promptFound ? "ok" : "missing"} generate=${
           res.generateFound ? "ok" : "missing"
         } — try overriding selectors in Settings.`,
       );
       return;
     }
-    ui.statusValue.textContent = "Ready";
-    if (!silent) log("[detect] Leonardo UI ready.");
+    lane.ui.statusValue.textContent = "Ready";
+    if (!silent) log(lane, `[detect] Leonardo ${lane.mode} UI ready.`);
   } catch (err) {
-    ui.statusValue.textContent = "Detect error";
-    log("[detect] " + (err?.message || err));
+    lane.ui.statusValue.textContent = "Detect error";
+    log(lane, "[detect] " + (err?.message || err));
   }
 }
 
 // ---------- QUEUE RENDER --------------------------------------------------
 
-function renderQueue() {
-  ui.queueList.innerHTML = "";
-  for (const item of state.queue) {
+function renderQueue(lane) {
+  lane.ui.queueList.innerHTML = "";
+  for (const item of lane.state.queue) {
     const li = document.createElement("li");
     li.className = "queue__item";
 
@@ -238,39 +336,46 @@ function renderQueue() {
 
     const meta = document.createElement("span");
     meta.className = "queue__meta";
-    if (item.status === "done") meta.textContent = `${item.imageUrls.length} img`;
-    else if (item.status === "failed") meta.textContent = item.error || "failed";
-    else meta.textContent = item.status;
+    if (item.status === "done") {
+      const unit = lane.mode === "video" ? "vid" : "img";
+      meta.textContent = `${item.imageUrls.length} ${unit}`;
+    } else if (item.status === "failed") {
+      meta.textContent = item.error || "failed";
+    } else {
+      meta.textContent = item.status;
+    }
     li.appendChild(meta);
 
     if (item.status === "failed") {
       const retry = document.createElement("button");
       retry.className = "queue__retry";
       retry.textContent = "retry";
-      retry.addEventListener("click", () => retryItem(item.id));
+      retry.addEventListener("click", () => retryItem(lane, item.id));
       li.appendChild(retry);
     }
 
-    ui.queueList.appendChild(li);
+    lane.ui.queueList.appendChild(li);
   }
-  const done = state.queue.filter((i) => i.status === "done").length;
-  const failed = state.queue.filter((i) => i.status === "failed").length;
-  const total = state.queue.length;
-  ui.queueSummary.textContent = total ? `${done}/${total} done · ${failed} failed` : "—";
+  const done = lane.state.queue.filter((i) => i.status === "done").length;
+  const failed = lane.state.queue.filter((i) => i.status === "failed").length;
+  const total = lane.state.queue.length;
+  lane.ui.queueSummary.textContent = total
+    ? `${done}/${total} done · ${failed} failed`
+    : "—";
 }
 
-function log(line) {
+function log(lane, line) {
   const stamp = new Date().toLocaleTimeString();
-  ui.logBody.textContent += `[${stamp}] ${line}\n`;
-  ui.logBody.scrollTop = ui.logBody.scrollHeight;
+  lane.ui.logBody.textContent += `[${stamp}] ${line}\n`;
+  lane.ui.logBody.scrollTop = lane.ui.logBody.scrollHeight;
 }
 
 // ---------- RUN LOOP ------------------------------------------------------
 
-async function onStart() {
-  const prompts = parsePrompts(ui.promptInput.value, ui.splitMode.value);
+async function onStart(lane) {
+  const prompts = parsePrompts(lane.ui.promptInput.value, sharedUi.splitMode.value);
   if (!prompts.length) {
-    log("[run] No prompts to queue.");
+    log(lane, "[run] No prompts to queue.");
     return;
   }
 
@@ -278,57 +383,74 @@ async function onStart() {
   state.settings = await readSettingsFromUi();
   await writeSettings(state.settings);
 
-  state.queue = prompts.map((p, i) => makeQueueItem(p, i));
-  state.running = true;
-  state.paused = false;
-  state.stopRequested = false;
-  toggleRunningControls(true);
-  ui.statusValue.textContent = "Running";
-  renderQueue();
-  log(`[run] Starting with ${prompts.length} prompt(s).`);
+  lane.state.queue = prompts.map((p, i) => makeQueueItem(p, i));
+  lane.state.running = true;
+  lane.state.paused = false;
+  lane.state.stopRequested = false;
+  toggleRunningControls(lane, true);
+  lane.ui.statusValue.textContent = "Running";
+  renderQueue(lane);
+  log(lane, `[run] Starting with ${prompts.length} prompt(s).`);
 
-  await runLoop();
+  await runLoop(lane);
 
-  state.running = false;
-  toggleRunningControls(false);
-  if (state.stopRequested) {
-    ui.statusValue.textContent = "Stopped";
-    log("[run] Stopped by user.");
+  lane.state.running = false;
+  toggleRunningControls(lane, false);
+  if (lane.state.stopRequested) {
+    lane.ui.statusValue.textContent = "Stopped";
+    log(lane, "[run] Stopped by user.");
   } else {
-    const failed = state.queue.filter((i) => i.status === "failed").length;
-    ui.statusValue.textContent = failed ? `Done (${failed} failed)` : "Completed";
-    log(`[run] Done. ${failed} failure(s).`);
+    const failed = lane.state.queue.filter((i) => i.status === "failed").length;
+    lane.ui.statusValue.textContent = failed ? `Done (${failed} failed)` : "Completed";
+    log(lane, `[run] Done. ${failed} failure(s).`);
   }
 }
 
-async function runLoop() {
-  await chrome.runtime.sendMessage({ type: "ensureLeonardoTab", focus: false });
+async function runLoop(lane) {
+  await chrome.runtime.sendMessage({
+    type: "ensureLeonardoTab",
+    focus: false,
+    targetUrl: lane.targetUrlFn(),
+  });
 
-  for (const item of state.queue) {
-    if (state.stopRequested) break;
-    while (state.paused && !state.stopRequested) {
+  for (const item of lane.state.queue) {
+    if (lane.state.stopRequested) break;
+    while (lane.state.paused && !lane.state.stopRequested) {
       await new Promise((r) => setTimeout(r, 500));
     }
-    if (state.stopRequested) break;
+    if (lane.state.stopRequested) break;
 
-    await runSingle(item);
-    renderQueue();
+    await runSingle(lane, item);
+    renderQueue(lane);
 
-    if (state.stopRequested) break;
-    const delay = Number(state.settings.delaySeconds) || 0;
+    if (lane.state.stopRequested) break;
+    const delay = Number(laneDelaySeconds(lane)) || 0;
     if (delay > 0) {
-      log(`[run] Sleeping ${delay}s before next prompt…`);
-      await sleepInterruptible(delay * 1000);
+      log(lane, `[run] Sleeping ${delay}s before next prompt…`);
+      await sleepInterruptible(lane, delay * 1000);
     }
   }
 }
 
-async function runSingle(item) {
+function laneDelaySeconds(lane) {
+  return clampNumber(lane.ui.delayInput.value, 0, 600, 3);
+}
+
+function laneTimeoutSeconds(lane) {
+  return clampNumber(lane.ui.timeoutInput.value, 10, 3600, lane.defaultTimeout);
+}
+
+async function runSingle(lane, item) {
   item.status = "running";
   item.startedAt = Date.now();
   item.attempts += 1;
-  renderQueue();
-  log(`[run] Submitting: ${item.prompt.slice(0, 80)}${item.prompt.length > 80 ? "…" : ""}`);
+  renderQueue(lane);
+  log(
+    lane,
+    `[run] Submitting: ${item.prompt.slice(0, 80)}${item.prompt.length > 80 ? "…" : ""}`,
+  );
+
+  const targetUrl = lane.targetUrlFn();
 
   let submit;
   try {
@@ -336,12 +458,14 @@ async function runSingle(item) {
       type: "submitPrompt",
       prompt: item.prompt,
       settings: state.settings,
+      mode: lane.mode,
+      targetUrl,
     });
   } catch (err) {
     submit = { ok: false, error: String(err?.message ?? err) };
   }
   if (!submit?.ok) {
-    return failItem(item, submit?.error || "submit failed");
+    return failItem(lane, item, submit?.error || "submit failed");
   }
 
   let waitRes;
@@ -349,25 +473,28 @@ async function runSingle(item) {
     waitRes = await chrome.runtime.sendMessage({
       type: "waitForCompletion",
       baseline: submit.baseline || [],
-      timeoutSeconds: Number(state.settings.timeoutSeconds) || 180,
+      timeoutSeconds: laneTimeoutSeconds(lane),
       settings: state.settings,
+      mode: lane.mode,
+      targetUrl,
     });
   } catch (err) {
     waitRes = { ok: false, error: String(err?.message ?? err) };
   }
   if (!waitRes?.ok) {
     if (state.settings.autoRetry && item.attempts < 2) {
-      log(`[run] retry after wait failure: ${waitRes?.error || "unknown"}`);
-      return runSingle(item);
+      log(lane, `[run] retry after wait failure: ${waitRes?.error || "unknown"}`);
+      return runSingle(lane, item);
     }
-    return failItem(item, waitRes?.error || "wait failed");
+    return failItem(lane, item, waitRes?.error || "wait failed");
   }
 
   item.imageUrls = waitRes.imageUrls || [];
-  log(`[run] Got ${item.imageUrls.length} image(s).`);
+  const unit = lane.mode === "video" ? "video" : "image";
+  log(lane, `[run] Got ${item.imageUrls.length} ${unit}(s).`);
 
   if (state.settings.autoDownload && item.imageUrls.length) {
-    await downloadAll(item);
+    await downloadAll(lane, item);
   } else if (item.imageUrls.length) {
     await appendLibrary(
       item.imageUrls.map((url) => ({
@@ -375,6 +502,7 @@ async function runSingle(item) {
         prompt: item.prompt,
         savedAt: Date.now(),
         fileId: fileIdFromUrl(url),
+        mode: lane.mode,
       })),
     );
   }
@@ -383,7 +511,7 @@ async function runSingle(item) {
   item.finishedAt = Date.now();
 }
 
-async function downloadAll(item) {
+async function downloadAll(lane, item) {
   const newEntries = [];
   for (let idx = 0; idx < item.imageUrls.length; idx++) {
     const url = item.imageUrls[idx];
@@ -400,11 +528,11 @@ async function downloadAll(item) {
       })
       .catch((err) => ({ ok: false, error: String(err?.message ?? err) }));
     if (!res?.ok) {
-      log(`[download] Failed: ${res?.error || "unknown"}`);
+      log(lane, `[download] Failed: ${res?.error || "unknown"}`);
     } else if (res.skipped) {
-      log(`[download] Skipped duplicate (fileId ${fileId}).`);
+      log(lane, `[download] Skipped duplicate (fileId ${fileId}).`);
     } else {
-      log(`[download] Saved → ${filename}`);
+      log(lane, `[download] Saved → ${filename}`);
     }
     newEntries.push({
       url,
@@ -412,61 +540,62 @@ async function downloadAll(item) {
       savedAt: Date.now(),
       fileId,
       filename,
+      mode: lane.mode,
     });
   }
   await appendLibrary(newEntries);
 }
 
-function failItem(item, error) {
+function failItem(lane, item, error) {
   item.status = "failed";
   item.error = error;
   item.finishedAt = Date.now();
-  log(`[run] Failed: ${error}`);
+  log(lane, `[run] Failed: ${error}`);
 }
 
-function onPauseResume() {
-  state.paused = !state.paused;
-  ui.pauseBtn.textContent = state.paused ? "Resume" : "Pause";
-  log(state.paused ? "[run] Paused." : "[run] Resumed.");
+function onPauseResume(lane) {
+  lane.state.paused = !lane.state.paused;
+  lane.ui.pauseBtn.textContent = lane.state.paused ? "Resume" : "Pause";
+  log(lane, lane.state.paused ? "[run] Paused." : "[run] Resumed.");
 }
 
-function onStop() {
-  state.stopRequested = true;
-  state.paused = false;
-  log("[run] Stop requested.");
+function onStop(lane) {
+  lane.state.stopRequested = true;
+  lane.state.paused = false;
+  log(lane, "[run] Stop requested.");
 }
 
-function toggleRunningControls(running) {
-  ui.startBtn.disabled = running;
-  ui.pauseBtn.disabled = !running;
-  ui.stopBtn.disabled = !running;
-  ui.pauseBtn.textContent = "Pause";
+function toggleRunningControls(lane, running) {
+  lane.ui.startBtn.disabled = running;
+  lane.ui.pauseBtn.disabled = !running;
+  lane.ui.stopBtn.disabled = !running;
+  lane.ui.pauseBtn.textContent = "Pause";
 }
 
-async function retryItem(id) {
-  const item = state.queue.find((i) => i.id === id);
+async function retryItem(lane, id) {
+  const item = lane.state.queue.find((i) => i.id === id);
   if (!item) return;
   item.status = "queued";
   item.error = null;
-  renderQueue();
-  if (!state.running) {
-    state.running = true;
-    state.stopRequested = false;
-    toggleRunningControls(true);
-    ui.statusValue.textContent = "Running";
-    await runSingle(item);
-    renderQueue();
-    state.running = false;
-    toggleRunningControls(false);
-    ui.statusValue.textContent = "Idle";
+  renderQueue(lane);
+  if (!lane.state.running) {
+    lane.state.running = true;
+    lane.state.stopRequested = false;
+    toggleRunningControls(lane, true);
+    lane.ui.statusValue.textContent = "Running";
+    await runSingle(lane, item);
+    renderQueue(lane);
+    lane.state.running = false;
+    toggleRunningControls(lane, false);
+    lane.ui.statusValue.textContent = "Idle";
   }
 }
 
-function sleepInterruptible(ms) {
+function sleepInterruptible(lane, ms) {
   return new Promise((resolve) => {
     const start = Date.now();
     const tick = () => {
-      if (state.stopRequested) return resolve();
+      if (lane.state.stopRequested) return resolve();
       if (Date.now() - start >= ms) return resolve();
       setTimeout(tick, 200);
     };
@@ -474,19 +603,50 @@ function sleepInterruptible(ms) {
   });
 }
 
+// ---------- VIDEO TAB ACTIONS --------------------------------------------
+
+async function onOpenVideoGenerator() {
+  try {
+    const targetUrl = videoLane.targetUrlFn();
+    await chrome.runtime.sendMessage({
+      type: "ensureLeonardoTab",
+      focus: true,
+      targetUrl,
+    });
+    log(videoLane, `[video] Navigated Leonardo tab to ${shortUrl(targetUrl)}`);
+    // Detect after a short delay to let the page register.
+    setTimeout(() => detect(videoLane, { silent: false }), 1500);
+  } catch (err) {
+    log(videoLane, `[video] Failed to open: ${err?.message || err}`);
+  }
+}
+
+function shortUrl(url) {
+  try {
+    const u = new URL(url);
+    return u.pathname + (u.search ? "?…" : "");
+  } catch {
+    return url;
+  }
+}
+
 // ---------- SETTINGS ------------------------------------------------------
 
 async function readSettingsFromUi() {
   return {
-    promptSelector: ui.promptSelector.value.trim(),
-    generateSelector: ui.generateSelector.value.trim(),
-    imageSelector: ui.imageSelector.value.trim(),
-    filenameTemplate: ui.filenameTemplate.value.trim() || DEFAULT_FILENAME_TEMPLATE,
-    delaySeconds: clampNumber(ui.delayInput.value, 0, 600, 3),
-    timeoutSeconds: clampNumber(ui.timeoutInput.value, 10, 1800, 180),
-    autoDownload: ui.autoDownload.checked,
-    autoRetry: ui.autoRetry.checked,
-    splitMode: ui.splitMode.value,
+    promptSelector: sharedUi.promptSelector.value.trim(),
+    generateSelector: sharedUi.generateSelector.value.trim(),
+    imageSelector: sharedUi.imageSelector.value.trim(),
+    videoSelector: sharedUi.videoSelector.value.trim(),
+    videoUrl: sharedUi.videoUrl.value.trim(),
+    filenameTemplate:
+      sharedUi.filenameTemplate.value.trim() || DEFAULT_FILENAME_TEMPLATE,
+    delaySeconds: clampNumber(imageLane.ui.delayInput.value, 0, 600, 3),
+    timeoutSeconds: clampNumber(imageLane.ui.timeoutInput.value, 10, 1800, 180),
+    videoTimeoutSeconds: clampNumber(videoLane.ui.timeoutInput.value, 30, 3600, 600),
+    autoDownload: sharedUi.autoDownload.checked,
+    autoRetry: sharedUi.autoRetry.checked,
+    splitMode: sharedUi.splitMode.value,
   };
 }
 
@@ -499,38 +659,46 @@ function clampNumber(raw, min, max, fallback) {
 async function onSaveSettings() {
   state.settings = await readSettingsFromUi();
   await writeSettings(state.settings);
-  log("[settings] Saved.");
+  log(imageLane, "[settings] Saved.");
 }
 
 async function onResetSettings() {
   state.settings = { ...DEFAULT_SETTINGS };
   hydrateSettings(state.settings);
   await writeSettings(state.settings);
-  log("[settings] Reset to defaults.");
+  log(imageLane, "[settings] Reset to defaults.");
 }
 
 // ---------- LIBRARY -------------------------------------------------------
 
 async function refreshLibrary() {
   const items = await readLibrary();
-  ui.librarySummary.textContent = items.length
-    ? `${items.length} image(s) tracked`
+  sharedUi.librarySummary.textContent = items.length
+    ? `${items.length} item(s) tracked`
     : "No images downloaded yet.";
-  ui.libraryList.innerHTML = "";
+  sharedUi.libraryList.innerHTML = "";
   for (const it of items.slice(0, 60)) {
     const li = document.createElement("li");
     li.className = "library__item";
-    const img = document.createElement("img");
-    img.loading = "lazy";
-    img.src = it.url;
-    img.alt = it.prompt || "";
-    li.appendChild(img);
+    const isVideo = it.mode === "video" || /\.(mp4|webm|mov)(\?|$)/i.test(it.url);
+    const media = isVideo ? document.createElement("video") : document.createElement("img");
+    if (isVideo) {
+      media.muted = true;
+      media.playsInline = true;
+      media.preload = "metadata";
+      media.controls = true;
+    } else {
+      media.loading = "lazy";
+      media.alt = it.prompt || "";
+    }
+    media.src = it.url;
+    li.appendChild(media);
     const p = document.createElement("span");
     p.className = "library__prompt";
     p.textContent = it.prompt || "";
     p.title = it.prompt || "";
     li.appendChild(p);
-    ui.libraryList.appendChild(li);
+    sharedUi.libraryList.appendChild(li);
   }
 }
 
@@ -538,5 +706,5 @@ async function refreshLibrary() {
 
 init().catch((err) => {
   console.error("[leonardo-image-auto] init failed", err);
-  ui.statusValue.textContent = "Init error";
+  imageLane.ui.statusValue.textContent = "Init error";
 });

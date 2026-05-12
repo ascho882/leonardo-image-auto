@@ -33,6 +33,11 @@
     'img[src*="cdn.leonardo.ai"], img[src*="leonardo-image-gen"], ' +
     'img[alt*="Generated" i], [data-testid*="generated"] img';
 
+  const DEFAULT_VIDEO_SELECTORS =
+    'video[src*="cdn.leonardo.ai"], video source[src*="cdn.leonardo.ai"], ' +
+    'video[src*="leonardo-video-gen"], video source[src*="leonardo-video-gen"], ' +
+    '[data-testid*="video"] video';
+
   // ---------- DOM HELPERS --------------------------------------------------
 
   function isVisible(el) {
@@ -91,6 +96,29 @@
     return out;
   }
 
+  // Read the source URL off either an <img>, a <video>, or a <source> child
+  // of a <video>. <video> sometimes lazy-loads the src so we also check the
+  // currentSrc / dataset.src fallback.
+  function readSrc(el) {
+    if (!el) return "";
+    if (el.tagName === "SOURCE") return el.getAttribute("src") || el.src || "";
+    if (el.tagName === "VIDEO") {
+      const explicit = el.getAttribute("src");
+      if (explicit) return explicit;
+      const child = el.querySelector("source[src]");
+      if (child) return child.getAttribute("src") || "";
+      return el.currentSrc || el.dataset?.src || "";
+    }
+    return el.getAttribute("src") || el.dataset?.src || "";
+  }
+
+  function selectorsForMode(settings, mode) {
+    if (mode === "video") {
+      return settings?.videoSelector?.trim() || DEFAULT_VIDEO_SELECTORS;
+    }
+    return settings?.imageSelector?.trim() || DEFAULT_IMAGE_SELECTORS;
+  }
+
   // React swallows native value setters; we have to use the native one and
   // dispatch an `input` event for controlled textareas to update.
   function setNativeValue(el, value) {
@@ -125,19 +153,35 @@
 
   // ---------- DETECTION ----------------------------------------------------
 
-  function detectReadiness(settings) {
+  // Identify what page we're on so the side panel can present mode-aware
+  // status messages. Image gen lives at /image-generation; the new video
+  // generator is the /generate route, often with a model= query param.
+  function classifyPage() {
+    const path = location.pathname;
+    if (/\/image-generation/.test(path)) return "image";
+    if (/\/generate|\/realtime/.test(path)) return "video";
+    return "other";
+  }
+
+  function detectReadiness(settings, mode) {
     const promptEl = findFirstVisible(
       settings?.promptSelector?.trim() || DEFAULT_PROMPT_SELECTORS,
     );
     const generateEl = findFirstVisible(
       settings?.generateSelector?.trim() || DEFAULT_GENERATE_SELECTORS,
     );
-    const onGenPage = /\/image-generation|\/generate|\/realtime/.test(location.pathname);
+    const pageKind = classifyPage();
+    // If mode is given, require it to match the page; otherwise accept any
+    // of the known generator routes.
+    const onGenPage = mode
+      ? pageKind === mode
+      : pageKind !== "other";
     const ready = Boolean(promptEl && generateEl);
     return {
       ok: true,
       ready,
       onGenPage,
+      pageKind,
       url: location.href,
       promptFound: Boolean(promptEl),
       generateFound: Boolean(generateEl),
@@ -146,9 +190,9 @@
 
   // ---------- SUBMIT + WAIT ------------------------------------------------
 
-  function snapshotImageIds(selectorList) {
-    const imgs = findAllMatching(selectorList);
-    return new Set(imgs.map((img) => img.getAttribute("src") || img.dataset.src || ""));
+  function snapshotResultSrcs(selectorList) {
+    const els = findAllMatching(selectorList);
+    return new Set(els.map((el) => readSrc(el)).filter(Boolean));
   }
 
   async function submitPrompt(prompt, settings) {
@@ -183,44 +227,42 @@
     return { ok: true };
   }
 
-  async function waitForCompletion({ baseline, timeoutMs, imageSelector }) {
+  async function waitForCompletion({ baseline, timeoutMs, resultSelector }) {
     const baselineSet = new Set(baseline || []);
-    const selectors = imageSelector?.trim() || DEFAULT_IMAGE_SELECTORS;
+    const selectors = resultSelector;
 
-    // Phase 1: wait for at least one new image to appear.
-    let newImages = [];
+    // Phase 1: wait for at least one new result element to appear.
+    let newEls = [];
     await waitFor(
       () => {
         const current = findAllMatching(selectors);
-        newImages = current.filter((img) => {
-          const src = img.getAttribute("src") || img.dataset.src || "";
+        newEls = current.filter((el) => {
+          const src = readSrc(el);
           return src && !baselineSet.has(src);
         });
-        return newImages.length > 0;
+        return newEls.length > 0;
       },
       { timeoutMs, intervalMs: 750 },
     );
 
-    // Phase 2: wait for the new-image count to stabilize (no growth in 4s).
-    let lastCount = newImages.length;
+    // Phase 2: wait for the new-result count to stabilize (no growth in 4s).
+    let lastCount = newEls.length;
     let stableSince = Date.now();
     while (Date.now() - stableSince < 4000) {
       await new Promise((r) => setTimeout(r, 750));
       const current = findAllMatching(selectors);
-      const fresh = current.filter((img) => {
-        const src = img.getAttribute("src") || img.dataset.src || "";
+      const fresh = current.filter((el) => {
+        const src = readSrc(el);
         return src && !baselineSet.has(src);
       });
       if (fresh.length !== lastCount) {
         lastCount = fresh.length;
         stableSince = Date.now();
       }
-      newImages = fresh;
+      newEls = fresh;
     }
 
-    const urls = newImages
-      .map((img) => img.getAttribute("src") || img.dataset.src)
-      .filter(Boolean);
+    const urls = newEls.map((el) => readSrc(el)).filter(Boolean);
     return { ok: true, imageUrls: Array.from(new Set(urls)) };
   }
 
@@ -231,12 +273,11 @@
       try {
         switch (msg?.type) {
           case "detectReadiness":
-            sendResponse(detectReadiness(msg.settings || {}));
+            sendResponse(detectReadiness(msg.settings || {}, msg.mode));
             return;
           case "submitPrompt": {
-            const baselineSet = snapshotImageIds(
-              (msg.settings && msg.settings.imageSelector?.trim()) || DEFAULT_IMAGE_SELECTORS,
-            );
+            const resultSelector = selectorsForMode(msg.settings || {}, msg.mode);
+            const baselineSet = snapshotResultSrcs(resultSelector);
             const baseline = Array.from(baselineSet);
             const submit = await submitPrompt(msg.prompt, msg.settings || {});
             sendResponse({ ...submit, baseline });
@@ -244,11 +285,11 @@
           }
           case "waitForCompletion": {
             try {
+              const resultSelector = selectorsForMode(msg.settings || {}, msg.mode);
               const result = await waitForCompletion({
                 baseline: msg.baseline || [],
                 timeoutMs: (msg.timeoutSeconds || 180) * 1000,
-                imageSelector:
-                  (msg.settings && msg.settings.imageSelector) || DEFAULT_IMAGE_SELECTORS,
+                resultSelector,
               });
               sendResponse(result);
             } catch (err) {
