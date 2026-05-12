@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Leonardo Image Auto</title>
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand__title">Leonardo Image Auto</span>
+        <span class="brand__version" id="versionLabel"></span>
+      </div>
+      <nav class="tabs" role="tablist">
+        <button class="tab tab--active" data-tab="run" role="tab" aria-selected="true">Run</button>
+        <button class="tab" data-tab="library" role="tab" aria-selected="false">Library</button>
+        <button class="tab" data-tab="settings" role="tab" aria-selected="false">Settings</button>
+      </nav>
+    </header>
+
+    <main>
+      <!-- RUN TAB ------------------------------------------------------- -->
+      <section class="panel panel--active" data-panel="run">
+        <div class="status-card">
+          <div class="status-card__row">
+            <span class="status-card__label">Status</span>
+            <span class="status-card__value" id="statusValue">Idle</span>
+          </div>
+          <div class="status-card__row">
+            <span class="status-card__label">Leonardo tab</span>
+            <span class="status-card__value" id="tabValue">Not detected</span>
+          </div>
+          <div class="status-card__row">
+            <span class="status-card__label">Last check</span>
+            <span class="status-card__value" id="lastCheckValue">—</span>
+          </div>
+          <div class="status-card__actions">
+            <button id="detectBtn" class="btn btn--ghost">Refresh detect</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="promptInput">Prompts</label>
+          <textarea
+            id="promptInput"
+            rows="8"
+            placeholder="One prompt per line. Empty lines are ignored."
+          ></textarea>
+          <div class="row row--between">
+            <div class="row row--gap">
+              <label class="file-btn">
+                <input type="file" id="promptFile" accept=".txt,text/plain" hidden />
+                Import .txt
+              </label>
+              <button id="clearPromptsBtn" class="btn btn--ghost btn--small">Clear</button>
+            </div>
+            <span class="muted" id="promptCount">0 prompts</span>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="splitMode">Split mode</label>
+          <select id="splitMode">
+            <option value="line">One per line</option>
+            <option value="blank">Blank-line separated</option>
+          </select>
+        </div>
+
+        <div class="grid grid--two">
+          <div class="field">
+            <label for="delayInput">Delay between prompts (s)</label>
+            <input type="number" id="delayInput" min="0" step="1" value="3" />
+          </div>
+          <div class="field">
+            <label for="timeoutInput">Per-prompt timeout (s)</label>
+            <input type="number" id="timeoutInput" min="10" step="5" value="180" />
+          </div>
+        </div>
+
+        <div class="grid grid--two">
+          <div class="field field--check">
+            <label>
+              <input type="checkbox" id="autoDownload" checked />
+              Auto-download images
+            </label>
+          </div>
+          <div class="field field--check">
+            <label>
+              <input type="checkbox" id="autoRetry" />
+              Retry failed prompts once
+            </label>
+          </div>
+        </div>
+
+        <div class="run-controls">
+          <button id="startBtn" class="btn btn--primary">Start</button>
+          <button id="pauseBtn" class="btn btn--ghost" disabled>Pause</button>
+          <button id="stopBtn" class="btn btn--danger" disabled>Stop</button>
+        </div>
+
+        <div class="queue">
+          <div class="queue__header">
+            <span>Queue</span>
+            <span class="muted" id="queueSummary">—</span>
+          </div>
+          <ul id="queueList" class="queue__list" aria-live="polite"></ul>
+        </div>
+
+        <div class="log">
+          <div class="log__header">
+            <span>Log</span>
+            <button id="clearLogBtn" class="btn btn--ghost btn--small">Clear</button>
+          </div>
+          <pre id="logBody" class="log__body"></pre>
+        </div>
+      </section>
+
+      <!-- LIBRARY TAB --------------------------------------------------- -->
+      <section class="panel" data-panel="library">
+        <div class="row row--between">
+          <span class="muted" id="librarySummary">No images downloaded yet.</span>
+          <button id="clearLibraryBtn" class="btn btn--ghost btn--small">Clear history</button>
+        </div>
+        <ul id="libraryList" class="library__list"></ul>
+      </section>
+
+      <!-- SETTINGS TAB -------------------------------------------------- -->
+      <section class="panel" data-panel="settings">
+        <p class="muted">
+          Selectors are used by the content script to interact with Leonardo's web UI.
+          Leave blank to use the built-in defaults. The first selector that matches an element wins
+          (comma-separated CSS selectors).
+        </p>
+
+        <div class="field">
+          <label for="promptSelector">Prompt textarea selector</label>
+          <input type="text" id="promptSelector" placeholder="(use defaults)" />
+          <span class="muted" id="promptSelectorDefault"></span>
+        </div>
+
+        <div class="field">
+          <label for="generateSelector">Generate button selector</label>
+          <input type="text" id="generateSelector" placeholder="(use defaults)" />
+          <span class="muted" id="generateSelectorDefault"></span>
+        </div>
+
+        <div class="field">
+          <label for="imageSelector">Generated image selector</label>
+          <input type="text" id="imageSelector" placeholder="(use defaults)" />
+          <span class="muted" id="imageSelectorDefault"></span>
+        </div>
+
+        <div class="field">
+          <label for="filenameTemplate">Download filename template</label>
+          <input
+            type="text"
+            id="filenameTemplate"
+            placeholder="leonardo/{date}/{prompt}-{idx}.{ext}"
+          />
+          <span class="muted">
+            Tokens: <code>{date}</code>, <code>{time}</code>, <code>{prompt}</code>,
+            <code>{idx}</code>, <code>{fileId}</code>, <code>{ext}</code>
+          </span>
+        </div>
+
+        <div class="row row--gap">
+          <button id="saveSettingsBtn" class="btn btn--primary">Save settings</button>
+          <button id="resetSettingsBtn" class="btn btn--ghost">Reset to defaults</button>
+        </div>
+      </section>
+    </main>
+
+    <script src="sidepanel.js" type="module"></script>
+  </body>
+</html>

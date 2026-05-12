@@ -1,0 +1,6 @@
+{
+  "extName": { "message": "Leonardo Image Auto" },
+  "extDescription": {
+    "message": "Queue prompts to Leonardo.ai image generator. Auto-submit, wait for results, and download images sequentially."
+  }
+}
